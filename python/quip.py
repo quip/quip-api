@@ -43,6 +43,7 @@ if PY3:
     import urllib.request
     import urllib.parse
     import urllib.error
+    from html.parser import HTMLParser
 
     Request = urllib.request.Request
     urlencode = urllib.parse.urlencode
@@ -54,6 +55,7 @@ if PY3:
 else:
     import urllib
     import urllib2
+    from HTMLParser import HTMLParser
 
     Request = urllib2.Request
     urlencode = urllib.urlencode
@@ -94,6 +96,50 @@ except AttributeError:
 # - Google App Engine (GAE): Per App Engine's documentation, you must request
 #   version 2.7.11 of the "ssl" library in your app.yaml file. See:
 #   https://cloud.google.com/appengine/docs/python/sockets/ssl_support
+
+
+class _HTMLDocumentParser(HTMLParser):
+    """Lenient HTML-to-ElementTree builder for document HTML that is not
+    well-formed XML."""
+
+    VOID_ELEMENTS = frozenset([
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    ])
+
+    def __init__(self):
+        if PY3:
+            HTMLParser.__init__(self, convert_charrefs=True)
+        else:
+            HTMLParser.__init__(self)
+        self.root = xml.etree.cElementTree.Element("html")
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag, attrs):
+        element = self._append(tag, attrs)
+        if tag not in self.VOID_ELEMENTS:
+            self.stack.append(element)
+
+    def handle_startendtag(self, tag, attrs):
+        self._append(tag, attrs)
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.stack) - 1, 0, -1):
+            if self.stack[index].tag == tag:
+                del self.stack[index:]
+                break
+
+    def handle_data(self, data):
+        parent = self.stack[-1]
+        if len(parent):
+            parent[-1].tail = (parent[-1].tail or "") + data
+        else:
+            parent.text = (parent.text or "") + data
+
+    def _append(self, tag, attrs):
+        attributes = dict((name, value or "") for name, value in attrs)
+        return xml.etree.cElementTree.SubElement(self.stack[-1], tag,
+                                                 attributes)
 
 
 class QuipError(Exception):
@@ -723,7 +769,17 @@ class QuipClient(object):
     def parse_document_html(self, document_html):
         """Returns an `ElementTree` for the given Quip document HTML"""
         document_xml = "<html>" + document_html + "</html>"
-        return xml.etree.cElementTree.fromstring(document_xml.encode("utf-8"))
+        try:
+            return xml.etree.cElementTree.fromstring(document_xml.encode("utf-8"))
+        except xml.etree.cElementTree.ParseError:
+            # Quip document HTML is XML-like, but user content can make it
+            # not well-formed XML (bare ampersands, named HTML entities such
+            # as &nbsp;, void elements like <br>, or mismatched tags). Fall
+            # back to a lenient HTML parser instead of failing the request.
+            parser = _HTMLDocumentParser()
+            parser.feed(document_xml)
+            parser.close()
+            return parser.root
 
     def parse_micros(self, usec):
         """Returns a `datetime` for the given microsecond string"""
